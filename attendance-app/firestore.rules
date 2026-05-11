@@ -1,0 +1,209 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==========================================
+    // HELPER FUNCTIONS
+    // ==========================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    // Check if the signed-in user owns a student document
+    // Uses email match instead of a get() call to avoid
+    // chicken-and-egg problem during registration
+    function isStudentOwner(studentId) {
+      return isSignedIn() &&
+        (
+          // Match by UID stored on the document (after first write)
+          (resource != null && resource.data.uid == uid()) ||
+          // Match by email during first write (registration)
+          (request.resource != null && request.resource.data.uid == uid())
+        );
+    }
+
+    // Check if signed-in user is a lecturer
+    // Uses email domain as primary check (no extra read needed)
+    function isLecturerByEmail() {
+      return isSignedIn() &&
+        request.auth.token.email != null &&
+        request.auth.token.email.matches('.*@jkuat\\.ac\\.ke') &&
+        !request.auth.token.email.matches('.*@students\\.jkuat\\.ac\\.ke');
+    }
+
+    // Check if signed-in user owns a lecturer document
+    function isLecturerOwner(lecturerId) {
+      return isSignedIn() &&
+        (
+          (resource != null && resource.data.uid == uid()) ||
+          (request.resource != null && request.resource.data.uid == uid())
+        );
+    }
+
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.admin == true;
+    }
+
+    // ==========================================
+    // /students/{studentId}
+    // ==========================================
+    match /students/{studentId} {
+
+      // Read: own document, any lecturer, or admin
+      allow read: if isSignedIn() && (
+        isStudentOwner(studentId) ||
+        isLecturerByEmail() ||
+        isAdmin()
+      );
+
+      // CREATE: a newly registered student can write their own profile
+      // The uid in the new document must match the signed-in user
+      allow create: if isSignedIn() &&
+        request.resource.data.uid == uid() &&
+        request.resource.data.role == 'student';
+
+      // UPDATE: student updates their own profile, or admin
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        (resource.data.uid == uid())
+      );
+
+      // DELETE: admin only
+      allow delete: if isAdmin();
+    }
+
+    // ==========================================
+    // /lecturers/{lecturerId}
+    // ==========================================
+    match /lecturers/{lecturerId} {
+
+      // Read: any signed-in user (students need to see lecturer info)
+      allow read: if isSignedIn();
+
+      // CREATE: a newly registered lecturer writes their own profile
+      allow create: if isSignedIn() &&
+        request.resource.data.uid == uid() &&
+        request.resource.data.role == 'lecturer';
+
+      // UPDATE: lecturer updates their own profile, or admin
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        (resource.data.uid == uid())
+      );
+
+      // DELETE: admin only
+      allow delete: if isAdmin();
+    }
+
+    // ==========================================
+    // /classes/{classId}
+    // ==========================================
+    match /classes/{classId} {
+      // Any signed-in user can read
+      allow read: if isSignedIn();
+
+      // Lecturers and admins can create/update/delete
+      allow write: if isSignedIn() && (isLecturerByEmail() || isAdmin());
+    }
+
+    // ==========================================
+    // /attendance/{recordId}
+    // recordId format: {classId}_{date}_{studentId}
+    // ==========================================
+    match /attendance/{recordId} {
+
+      // Read: signed-in users can read records where they are the student,
+      // or lecturers/admins can read all
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        isLecturerByEmail() ||
+        resource.data.studentId == uid() ||
+        // Also allow matching by email for flexibility
+        resource.data.studentEmail == request.auth.token.email
+      );
+
+      // CREATE: student signs their own attendance
+      // - studentId must match their UID or email
+      // - verified must be true (GPS check passed)
+      allow create: if isSignedIn() &&
+        request.resource.data.verified == true &&
+        (
+          request.resource.data.studentId == uid() ||
+          request.resource.data.studentEmail == request.auth.token.email
+        );
+
+      // UPDATE/DELETE: admin or lecturer only
+      allow update: if isSignedIn() && (isAdmin() || isLecturerByEmail());
+      allow delete: if isAdmin();
+    }
+
+    // ==========================================
+    // /reports/{reportId}
+    // reportId format: {studentId}_{yearMonth}
+    // ==========================================
+    match /reports/{reportId} {
+
+      // Read: own reports, lecturers, admins
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        isLecturerByEmail() ||
+        resource.data.studentId == uid() ||
+        resource.data.studentEmail == request.auth.token.email
+      );
+
+      // Write: student writes their own report summary, or admin
+      allow write: if isSignedIn() && (
+        isAdmin() ||
+        isLecturerByEmail() ||
+        request.resource.data.studentId == uid() ||
+        request.resource.data.studentEmail == request.auth.token.email
+      );
+    }
+
+    // ==========================================
+    // /liveLocations/{studentId}
+    // Student broadcasts GPS position during class
+    // ==========================================
+    match /liveLocations/{studentId} {
+
+      // Read: lecturers and admins see all; student sees own
+      allow read: if isSignedIn() && (
+        isLecturerByEmail() ||
+        isAdmin() ||
+        studentId == uid()
+      );
+
+      // Write: student writes their own location
+      allow write: if isSignedIn() && (
+        studentId == uid() ||
+        request.resource.data.uid == uid()
+      );
+
+      // Delete: student removes own, or lecturer/admin clears
+      allow delete: if isSignedIn() && (
+        studentId == uid() ||
+        isLecturerByEmail() ||
+        isAdmin()
+      );
+    }
+
+    // ==========================================
+    // /userRoles/{uid}
+    // Stores role mapping: uid -> 'student' | 'lecturer'
+    // Used for quick role lookup without reading full profile
+    // ==========================================
+    match /userRoles/{userId} {
+      // User can read and write their own role document
+      allow read:   if isSignedIn() && userId == uid();
+      allow create: if isSignedIn() && userId == uid();
+      allow update: if isSignedIn() && userId == uid();
+      allow delete: if isAdmin();
+    }
+
+  }
+}
